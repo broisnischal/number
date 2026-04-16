@@ -1,0 +1,7 @@
+numpy
+opencv-python-headless
+pillow
+tensorflow
+scikit-learn
+matplotlib
+gradio
