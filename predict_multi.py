@@ -415,6 +415,137 @@ def draw_debug(image_path, boxes, out_path="debug_boxes.png"):
     cv2.imwrite(out_path, img)
 
 
+def predict_multi_image(
+    gray_orig: np.ndarray,
+    model,
+    *,
+    layout: str = "blobs",
+    expected_digits: int = 3,
+    decode: str = "embedding",
+    preprocess: str = "box",
+    box_source: str = "original",
+    dataset_dir: str = DEFAULT_DATASET_DIR,
+    gallery=None,
+    emb_bank=None,
+    emb_labels=None,
+):
+    """
+    Run multi-digit prediction on a grayscale image (HxW uint8).
+    Pass pre-loaded model; optionally pass pre-built gallery / embedding bank
+    (from load_training_gallery + build_embedding_bank) to avoid reloading.
+    Returns a JSON-friendly dict.
+    """
+    gray = remove_horizontal_lines(gray_orig.copy(), kernel_divisor=15, min_kernel=25)
+
+    use_gallery = decode in ("nearest", "embedding", "both")
+    if use_gallery and not gallery:
+        gallery = load_training_gallery(dataset_dir)
+    if not gallery and decode in ("nearest", "embedding"):
+        decode = "softmax"
+
+    if emb_bank is None and gallery and decode in ("embedding", "both"):
+        emb_bank, emb_labels = build_embedding_bank(model, gallery)
+    elif decode not in ("embedding", "both"):
+        emb_bank, emb_labels = None, None
+
+    if layout == "grid":
+        n = expected_digits if expected_digits > 0 else 3
+        rois = extract_digit_rois_grid_gaps(gray, n_columns=n)
+    elif layout == "grid-equal":
+        n = expected_digits if expected_digits > 0 else 3
+        rois = extract_digit_rois_grid_equal(gray, n_columns=n)
+    elif layout == "blobs":
+        k = expected_digits if expected_digits > 0 else 3
+        rois = extract_digit_rois_largest_blobs(gray, k=k)
+    else:
+        exp = expected_digits if expected_digits > 0 else None
+        rois = extract_digit_rois_components(gray, expected_digits=exp)
+
+    if not rois:
+        return {
+            "ok": True,
+            "digits": [],
+            "nepali": [],
+            "number_string": "",
+            "boxes": [],
+            "decode": decode,
+            "detail": {},
+        }
+
+    digits_sf = []
+    digits_px = []
+    digits_emb = []
+    nepali_px = []
+    nepali_emb = []
+    confidences_sf = []
+    mse_nn = []
+    sim_emb = []
+    boxes_out = []
+
+    for idx, (gray_crop, box) in enumerate(rois):
+        if preprocess == "box":
+            x1, y1, x2, y2 = [int(v) for v in box]
+            src = gray_orig if box_source == "original" else gray
+            h, w = src.shape[:2]
+            x1, y1 = max(0, x1), max(0, y1)
+            x2, y2 = min(w, x2), min(h, y2)
+            crop = src[y1:y2, x1:x2]
+            patch64 = preprocess_debug_box_crop(crop)
+        else:
+            patch64 = extract_digit_patch_like_dataset(gray_crop)
+
+        x = patch_to_model_input(patch64)
+        pred = model.predict(x, verbose=0)[0]
+        cls_sf = int(np.argmax(pred))
+        conf_sf = float(np.max(pred))
+        digits_sf.append(cls_sf)
+        confidences_sf.append(round(conf_sf * 100, 2))
+
+        if gallery:
+            cls_px, mse, _margin = predict_nearest_neighbor(patch64, gallery)
+            digits_px.append(cls_px)
+            nepali_px.append(NEPALI_DIGITS[cls_px])
+            mse_nn.append(round(mse, 5))
+        if emb_bank is not None:
+            cls_e, best_sim, _s2 = predict_nearest_embedding(
+                patch64, model, emb_bank, emb_labels
+            )
+            digits_emb.append(cls_e)
+            nepali_emb.append(NEPALI_DIGITS[cls_e])
+            sim_emb.append(round(best_sim, 4))
+        boxes_out.append([int(box[0]), int(box[1]), int(box[2]), int(box[3])])
+
+    detail = {
+        "softmax": {"digits": digits_sf, "confidence_pct": confidences_sf},
+        "pixel_nn": {"digits": digits_px, "nepali": nepali_px, "mse": mse_nn},
+        "embedding": {"digits": digits_emb, "nepali": nepali_emb, "cosine": sim_emb},
+    }
+
+    if decode == "softmax":
+        primary_digits, primary_nepali = digits_sf, [NEPALI_DIGITS[i] for i in digits_sf]
+    elif decode == "nearest":
+        primary_digits, primary_nepali = digits_px, nepali_px
+    elif decode == "embedding":
+        primary_digits, primary_nepali = digits_emb, nepali_emb
+    else:
+        primary_digits, primary_nepali = digits_emb, nepali_emb
+
+    num_str = "".join(str(d) for d in primary_digits)
+
+    return {
+        "ok": True,
+        "digits": primary_digits,
+        "nepali": primary_nepali,
+        "number_string": num_str,
+        "boxes": boxes_out,
+        "decode": decode,
+        "layout": layout,
+        "preprocess": preprocess,
+        "box_source": box_source,
+        "detail": detail,
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Predict multiple Nepali digits from one image."
@@ -482,8 +613,6 @@ def main():
         raise FileNotFoundError(f"Could not read image: {args.image}")
 
     # Detection uses line-cleaned gray; model can use original box crops (default).
-    gray = remove_horizontal_lines(gray_orig.copy(), kernel_divisor=15, min_kernel=25)
-
     model = tf.keras.models.load_model(args.model)
 
     gallery = []
@@ -501,84 +630,67 @@ def main():
     if gallery and args.decode in ("embedding", "both"):
         emb_bank, emb_labels = build_embedding_bank(model, gallery)
 
-    if args.layout == "grid":
-        n = args.expected_digits if args.expected_digits > 0 else 3
-        rois = extract_digit_rois_grid_gaps(gray, n_columns=n)
-    elif args.layout == "grid-equal":
-        n = args.expected_digits if args.expected_digits > 0 else 3
-        rois = extract_digit_rois_grid_equal(gray, n_columns=n)
-    elif args.layout == "blobs":
-        k = args.expected_digits if args.expected_digits > 0 else 3
-        rois = extract_digit_rois_largest_blobs(gray, k=k)
-    else:
-        exp = args.expected_digits if args.expected_digits > 0 else None
-        rois = extract_digit_rois_components(gray, expected_digits=exp)
+    result = predict_multi_image(
+        gray_orig,
+        model,
+        layout=args.layout,
+        expected_digits=args.expected_digits,
+        decode=args.decode,
+        preprocess=args.preprocess,
+        box_source=args.box_source,
+        dataset_dir=args.dataset_dir,
+        gallery=gallery,
+        emb_bank=emb_bank,
+        emb_labels=emb_labels,
+    )
 
-    if not rois:
+    if not result.get("boxes"):
         print("No digits detected.")
         print("Predicted digits array: []")
         return
 
     if args.save_patches:
         os.makedirs("debug_patches", exist_ok=True)
-
-    digits_sf = []
-    digits_px = []
-    digits_emb = []
-    nepali_px = []
-    nepali_emb = []
-    confidences_sf = []
-    mse_nn = []
-    sim_emb = []
-    boxes = []
-
-    for idx, (gray_crop, box) in enumerate(rois):
         if args.preprocess == "box":
-            x1, y1, x2, y2 = [int(v) for v in box]
-            src = gray_orig if args.box_source == "original" else gray
-            h, w = src.shape[:2]
-            x1, y1 = max(0, x1), max(0, y1)
-            x2, y2 = min(w, x2), min(h, y2)
-            crop = src[y1:y2, x1:x2]
-            patch64 = preprocess_debug_box_crop(crop)
-        else:
-            patch64 = extract_digit_patch_like_dataset(gray_crop)
-        if args.save_patches:
-            cv2.imwrite(os.path.join("debug_patches", f"patch_{idx:02d}.png"), patch64)
-        x = patch_to_model_input(patch64)
-        pred = model.predict(x, verbose=0)[0]
-        cls_sf = int(np.argmax(pred))
-        conf_sf = float(np.max(pred))
-        digits_sf.append(cls_sf)
-        confidences_sf.append(round(conf_sf * 100, 2))
-
-        if gallery:
-            cls_px, mse, _margin = predict_nearest_neighbor(patch64, gallery)
-            digits_px.append(cls_px)
-            nepali_px.append(NEPALI_DIGITS[cls_px])
-            mse_nn.append(round(mse, 5))
-        if emb_bank is not None:
-            cls_e, best_sim, _s2 = predict_nearest_embedding(
-                patch64, model, emb_bank, emb_labels
+            gray = remove_horizontal_lines(
+                gray_orig.copy(), kernel_divisor=15, min_kernel=25
             )
-            digits_emb.append(cls_e)
-            nepali_emb.append(NEPALI_DIGITS[cls_e])
-            sim_emb.append(round(best_sim, 4))
-        boxes.append(box)
+            for idx, box in enumerate(result["boxes"]):
+                x1, y1, x2, y2 = box
+                src = gray_orig if args.box_source == "original" else gray
+                h, w = src.shape[:2]
+                xa, ya = max(0, x1), max(0, y1)
+                xb, yb = min(w, x2), min(h, y2)
+                crop = src[ya:yb, xa:xb]
+                patch64 = preprocess_debug_box_crop(crop)
+                cv2.imwrite(
+                    os.path.join("debug_patches", f"patch_{idx:02d}.png"), patch64
+                )
+        else:
+            print("save-patches: skipped (only implemented for preprocess=box)")
 
+    boxes = [tuple(b) for b in result["boxes"]]
     if args.debug_boxes:
         draw_debug(args.image, boxes)
+
+    d = result["detail"]
+    digits_sf = d["softmax"]["digits"]
+    confidences_sf = d["softmax"]["confidence_pct"]
+    digits_px = d["pixel_nn"]["digits"]
+    nepali_px = d["pixel_nn"]["nepali"]
+    mse_nn = d["pixel_nn"]["mse"]
+    digits_emb = d["embedding"]["digits"]
+    nepali_emb = d["embedding"]["nepali"]
+    sim_emb = d["embedding"]["cosine"]
 
     print("Layout:", args.layout)
     print("Decode:", args.decode)
     print("Preprocess:", args.preprocess, "| box_source:", args.box_source)
 
     if args.decode == "softmax":
-        digits_out = digits_sf
-        nepali_out = [NEPALI_DIGITS[i] for i in digits_out]
-        print("Predicted digits array:", digits_out)
-        print("Predicted Nepali digits:", nepali_out)
-        print("Predicted number string:", "".join(str(d) for d in digits_out))
+        print("Predicted digits array:", digits_sf)
+        print("Predicted Nepali digits:", [NEPALI_DIGITS[i] for i in digits_sf])
+        print("Predicted number string:", "".join(str(d) for d in digits_sf))
         print("Softmax confidence per digit (%):", confidences_sf)
     elif args.decode == "nearest":
         print("Predicted digits array:", digits_px)

@@ -1,0 +1,7 @@
+.venv
+__pycache__
+*.pyc
+.git
+.cursor
+debug_patches
+dbg_blob_*.png

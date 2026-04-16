@@ -1,0 +1,289 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Nepali digits</title>
+  <style>
+    :root {
+      font-family: system-ui, sans-serif;
+      max-width: 42rem;
+      margin: 2rem auto;
+      padding: 0 1rem;
+      line-height: 1.5;
+    }
+    h1 { font-size: 1.25rem; }
+    h2 { font-size: 1rem; margin-top: 1.5rem; }
+    label { display: block; margin-top: 0.75rem; font-weight: 600; }
+    input[type="file"] { margin: 0.25rem 0; }
+    select, button { margin-top: 0.35rem; font-size: 1rem; }
+    button {
+      margin-top: 0.5rem;
+      margin-right: 0.5rem;
+      padding: 0.5rem 1rem;
+      cursor: pointer;
+    }
+    button.secondary { background: #f4f4f5; border: 1px solid #d4d4d8; }
+    pre {
+      background: #f4f4f5;
+      padding: 1rem;
+      overflow: auto;
+      border-radius: 6px;
+      font-size: 0.875rem;
+    }
+    .err { color: #b91c1c; }
+    img.preview { max-width: 100%; margin-top: 0.5rem; border-radius: 6px; display: block; }
+    .hint { color: #71717a; font-size: 0.875rem; }
+    .canvas-wrap {
+      margin-top: 0.5rem;
+      border: 2px solid #d4d4d8;
+      border-radius: 8px;
+      background: #fff;
+      touch-action: none;
+      max-width: 100%;
+      overflow: hidden;
+    }
+    #pad {
+      display: block;
+      width: 100%;
+      height: auto;
+      vertical-align: middle;
+      cursor: crosshair;
+    }
+    .row { margin-top: 0.5rem; }
+    section { margin-bottom: 1.5rem; }
+  </style>
+</head>
+<body>
+  <h1>Nepali handwritten digits</h1>
+  <p class="hint">Draw digits on the canvas or upload an image. Submits to <code>/api/predict</code>.</p>
+
+  <section>
+    <h2>Draw</h2>
+    <label for="pad">Writing pad</label>
+    <div class="canvas-wrap">
+      <canvas id="pad" width="560" height="240"></canvas>
+    </div>
+    <div class="row">
+      <button type="button" class="secondary" id="btn_clear">Clear</button>
+      <button type="button" id="btn_draw_predict">Predict drawing</button>
+    </div>
+  </section>
+
+  <section>
+    <h2>Or upload</h2>
+    <form id="f">
+      <label>Image file</label>
+      <input type="file" id="file" accept="image/*" />
+
+      <label>Layout</label>
+      <p class="hint" style="margin:0.25rem 0 0;">
+        For <strong>drawings</strong>, use <strong>blobs</strong>. Use <strong>grid-equal</strong> only if you drew
+        <em>three digits in three equal columns</em> — otherwise boxes and predictions will be wrong.
+      </p>
+      <select id="layout">
+        <option value="blobs" selected>blobs (3 largest regions)</option>
+        <option value="grid">grid (gap split)</option>
+        <option value="grid-equal">grid-equal</option>
+        <option value="components">components</option>
+      </select>
+
+      <label>Expected digit count</label>
+      <input type="number" id="expected_digits" value="3" min="1" max="20" />
+
+      <label>Decode</label>
+      <select id="decode">
+        <option value="embedding" selected>embedding (recommended)</option>
+        <option value="softmax">softmax</option>
+        <option value="nearest">nearest (pixels)</option>
+        <option value="both">both</option>
+      </select>
+
+      <label>Preprocess</label>
+      <select id="preprocess">
+        <option value="box" selected>box crop → 64×64</option>
+        <option value="extract">extract (threshold + pad)</option>
+      </select>
+
+      <label><input type="checkbox" id="debug_image" /> Return debug overlay (base64 PNG)</label>
+
+      <div class="row">
+        <button type="submit">Predict file</button>
+      </div>
+    </form>
+  </section>
+
+  <div id="preview-wrap" hidden>
+    <label>Last submitted preview</label>
+    <img id="preview" class="preview" alt="" />
+  </div>
+
+  <h2>Response</h2>
+  <pre id="out">Draw or choose a file, then predict.</pre>
+
+  <script>
+    const apiBase = "";
+
+    const pad = document.getElementById("pad");
+    const ctx = pad.getContext("2d");
+    const DPR = Math.min(window.devicePixelRatio || 1, 2);
+    const W = 560;
+    const H = 240;
+
+    function sizeCanvas() {
+      pad.width = W * DPR;
+      pad.height = H * DPR;
+      pad.style.width = W + "px";
+      pad.style.height = H + "px";
+      ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+      ctx.fillStyle = "#ffffff";
+      ctx.fillRect(0, 0, W, H);
+      ctx.strokeStyle = "#111827";
+      ctx.lineWidth = 3;
+      ctx.lineCap = "round";
+      ctx.lineJoin = "round";
+    }
+    sizeCanvas();
+
+    let drawing = false;
+    let hasInk = false;
+
+    function pos(e) {
+      const r = pad.getBoundingClientRect();
+      const x = (e.clientX ?? e.touches?.[0]?.clientX) - r.left;
+      const y = (e.clientY ?? e.touches?.[0]?.clientY) - r.top;
+      const sx = (x / r.width) * W;
+      const sy = (y / r.height) * H;
+      return { x: sx, y: sy };
+    }
+
+    function start(e) {
+      e.preventDefault();
+      drawing = true;
+      const p = pos(e);
+      ctx.beginPath();
+      ctx.moveTo(p.x, p.y);
+      hasInk = true;
+    }
+
+    function move(e) {
+      if (!drawing) return;
+      e.preventDefault();
+      const p = pos(e);
+      ctx.lineTo(p.x, p.y);
+      ctx.stroke();
+    }
+
+    function end(e) {
+      if (e) e.preventDefault();
+      drawing = false;
+    }
+
+    pad.addEventListener("mousedown", start);
+    pad.addEventListener("mousemove", move);
+    pad.addEventListener("mouseup", end);
+    pad.addEventListener("mouseleave", end);
+
+    pad.addEventListener("touchstart", start, { passive: false });
+    pad.addEventListener("touchmove", move, { passive: false });
+    pad.addEventListener("touchend", end);
+    pad.addEventListener("touchcancel", end);
+
+    document.getElementById("btn_clear").addEventListener("click", () => {
+      ctx.fillStyle = "#ffffff";
+      ctx.fillRect(0, 0, W, H);
+      ctx.strokeStyle = "#111827";
+      hasInk = false;
+    });
+
+    function queryParams() {
+      return new URLSearchParams({
+        layout: document.getElementById("layout").value,
+        expected_digits: document.getElementById("expected_digits").value,
+        decode: document.getElementById("decode").value,
+        preprocess: document.getElementById("preprocess").value,
+        box_source: "original",
+        debug_image: document.getElementById("debug_image").checked ? "true" : "false",
+      });
+    }
+
+    function showPreview(blob) {
+      const wrap = document.getElementById("preview-wrap");
+      const img = document.getElementById("preview");
+      img.src = URL.createObjectURL(blob);
+      wrap.hidden = false;
+    }
+
+    async function runPredict(file) {
+      const out = document.getElementById("out");
+      const fd = new FormData();
+      fd.append("file", file, file.name || "input.png");
+
+      out.textContent = "Loading…";
+      try {
+        const res = await fetch(`${apiBase}/api/predict?${queryParams()}`, {
+          method: "POST",
+          body: fd,
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          out.innerHTML = `<span class="err">${res.status}: ${JSON.stringify(data, null, 2)}</span>`;
+          return;
+        }
+        const { debug_image_png_base64, ...rest } = data;
+        out.textContent = JSON.stringify(rest, null, 2);
+        while (out.childNodes.length > 1) out.removeChild(out.lastChild);
+        if (debug_image_png_base64) {
+          const im = document.createElement("img");
+          im.className = "preview";
+          im.alt = "debug boxes";
+          im.src = "data:image/png;base64," + debug_image_png_base64;
+          out.appendChild(document.createElement("br"));
+          out.appendChild(im);
+        }
+      } catch (err) {
+        out.innerHTML = `<span class="err">${err.message}</span>`;
+      }
+    }
+
+    document.getElementById("btn_draw_predict").addEventListener("click", () => {
+      if (!hasInk) {
+        alert("Draw something on the pad first.");
+        return;
+      }
+      pad.toBlob(
+        (blob) => {
+          if (!blob) return;
+          showPreview(blob);
+          const file = new File([blob], "canvas.png", { type: "image/png" });
+          runPredict(file);
+        },
+        "image/png",
+        1
+      );
+    });
+
+    document.getElementById("file").addEventListener("change", (e) => {
+      const f = e.target.files[0];
+      const wrap = document.getElementById("preview-wrap");
+      const img = document.getElementById("preview");
+      if (!f) {
+        wrap.hidden = true;
+        return;
+      }
+      img.src = URL.createObjectURL(f);
+      wrap.hidden = false;
+    });
+
+    document.getElementById("f").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const file = document.getElementById("file").files[0];
+      if (!file) {
+        alert("Choose a file or use the drawing pad.");
+        return;
+      }
+      await runPredict(file);
+    });
+  </script>
+</body>
+</html>
